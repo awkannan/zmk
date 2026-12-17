@@ -197,6 +197,30 @@ config ZMK_BLE_PASSKEY_ENTRY
     bool "Require passkey entry on the keyboard to complete pairing"
     select RING_BUFFER
 
+config ZMK_BLE_SINGLE_HOST
+    bool "Only stay connected to the host of the active BLE profile"
+    select BT_FILTER_ACCEPT_LIST
+    help
+      By default ZMK stays connected to every paired host at once and only
+      sends keystrokes to the host of the active profile. Some hosts behave
+      differently while a keyboard is connected, e.g. phones and tablets hide
+      their on-screen keyboard.
+
+      With this option, selecting a profile disconnects the hosts of all other
+      profiles, and the keyboard only accepts connections from the active
+      profile's host (or from any host while the active profile is open for
+      pairing). Switching profiles is slower because the selected host has
+      to reconnect.
+
+config ZMK_BLE_SINGLE_HOST_IDLE_ON_USB
+    bool "Disconnect all BLE hosts while USB output is in use"
+    depends on ZMK_BLE_SINGLE_HOST && ZMK_USB
+    default y
+    help
+      While USB is the preferred output and the USB host is ready, disconnect
+      all BLE hosts and stop advertising. BLE resumes when USB is unplugged or
+      the preferred output is changed to BLE.
+
 config BT_SMP_ALLOW_UNAUTH_OVERWRITE
     imply ZMK_BLE_PASSKEY_ENTRY
 

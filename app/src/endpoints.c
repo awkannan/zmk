@@ -137,6 +137,12 @@ int zmk_endpoint_set_preferred_transport(enum zmk_transport transport) {
 
     update_current_endpoint();
 
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST_IDLE_ON_USB)
+    // The selected endpoint may not change (e.g. switching to BLE while it is not connected
+    // keeps USB as a fallback), so tell BLE directly to start or stop advertising.
+    zmk_ble_preferred_transport_changed();
+#endif
+
     return 0;
 }
 

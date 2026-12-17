@@ -46,6 +46,7 @@ static bool skip_discovery_on_connect = false;
 static bool read_directly_on_discovery = false;
 static bool write_hid_indicators_on_discovery = false;
 static bool subscribe_to_pointer_report = false;
+static bool continue_on_security_failure = false;
 static int32_t wait_on_start = 0;
 
 static void ble_central_native_posix_options(void) {
@@ -95,6 +96,11 @@ static void ble_central_native_posix_options(void) {
          .type = 'b',
          .dest = (void *)&write_hid_indicators_on_discovery,
          .descript = "Write HIDS indecator report after GATT characteristic discovery"},
+        {.is_switch = true,
+         .option = "continue_on_security_failure",
+         .type = 'b',
+         .dest = (void *)&continue_on_security_failure,
+         .descript = "Keep running when a security change fails, e.g. a refused reconnect"},
         {.option = "wait_on_start",
          .name = "milliseconds",
          .type = 'u',
@@ -437,6 +443,9 @@ static K_WORK_DELAYABLE_DEFINE(disconnect_work, do_disconnect_of_active);
 static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_security_err err) {
     if (err > BT_SECURITY_ERR_SUCCESS) {
         LOG_DBG("[Security Change Failed]");
+        if (continue_on_security_failure) {
+            return;
+        }
         exit(1);
     }
 
