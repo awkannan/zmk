@@ -215,7 +215,6 @@ config ZMK_BLE_SINGLE_HOST
 config ZMK_BLE_SINGLE_HOST_IDLE_ON_USB
     bool "Disconnect all BLE hosts while USB output is in use"
     depends on ZMK_BLE_SINGLE_HOST && ZMK_USB
-    default y
     help
       While USB is the preferred output and the USB host is ready, disconnect
       all BLE hosts and stop advertising. BLE resumes when USB is unplugged or
