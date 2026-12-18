@@ -37,6 +37,18 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/event_manager.h>
 #include <zmk/events/ble_active_profile_changed.h>
 
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST_IDLE_ON_USB)
+#include <zmk/endpoints.h>
+#include <zmk/events/endpoint_changed.h>
+#endif
+
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST) && defined(CONFIG_BT_CTLR_RL_SIZE)
+// The accept list holds identity addresses. Hosts using resolvable private addresses only match
+// it if the controller resolves them, which requires every bond to fit in the resolving list.
+BUILD_ASSERT(CONFIG_BT_MAX_PAIRED <= CONFIG_BT_CTLR_RL_SIZE,
+             "CONFIG_ZMK_BLE_SINGLE_HOST requires CONFIG_BT_MAX_PAIRED <= CONFIG_BT_CTLR_RL_SIZE");
+#endif
+
 #if IS_ENABLED(CONFIG_ZMK_BLE_PASSKEY_ENTRY)
 #include <zmk/events/keycode_state_changed.h>
 
@@ -51,12 +63,18 @@ enum advertising_type {
     ZMK_ADV_NONE,
     ZMK_ADV_DIR,
     ZMK_ADV_CONN,
+    ZMK_ADV_CONN_ACCEPT_LIST,
 } advertising_status;
 
 #define CURR_ADV(adv) (adv << 4)
 
 #define ZMK_ADV_CONN_NAME                                                                          \
     BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_NAME | BT_LE_ADV_OPT_FORCE_NAME_IN_AD,  \
+                    BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2, NULL)
+
+#define ZMK_ADV_CONN_NAME_ACCEPT_LIST                                                              \
+    BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_NAME | BT_LE_ADV_OPT_FORCE_NAME_IN_AD | \
+                        BT_LE_ADV_OPT_FILTER_CONN,                                                 \
                     BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2, NULL)
 
 static struct zmk_ble_profile profiles[ZMK_BLE_PROFILE_COUNT];
@@ -174,16 +192,58 @@ bool zmk_ble_profile_is_connected(uint8_t index) {
     }                                                                                              \
     advertising_status = ZMK_ADV_CONN;
 
+static int set_accept_list_to_active_profile(void) {
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST)
+    int err = bt_le_filter_accept_list_clear();
+    if (err) {
+        return err;
+    }
+    return bt_le_filter_accept_list_add(zmk_ble_active_profile_addr());
+#else
+    return -ENOTSUP;
+#endif
+}
+
+// Connectable advertising that only the active profile's host can connect to. Scan requests are
+// not filtered, so the keyboard stays visible to every host.
+#define CHECKED_ACCEPT_LIST_ADV()                                                                  \
+    err = set_accept_list_to_active_profile();                                                     \
+    if (err) {                                                                                     \
+        LOG_ERR("Failed to set the filter accept list (err %d)", err);                             \
+        return err;                                                                                \
+    }                                                                                              \
+    err = bt_le_adv_start(ZMK_ADV_CONN_NAME_ACCEPT_LIST, zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, \
+                          0);                                                                      \
+    if (err) {                                                                                     \
+        LOG_ERR("Advertising failed to start (err %d)", err);                                      \
+        return err;                                                                                \
+    }                                                                                              \
+    advertising_status = ZMK_ADV_CONN_ACCEPT_LIST;
+
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST_IDLE_ON_USB)
+// True while USB is both the preferred and the selected output. Checking both avoids going idle
+// when USB is only a fallback for a BLE host that is not connected yet.
+static bool ble_idle_for_usb(void) {
+    return zmk_endpoint_get_preferred_transport() == ZMK_TRANSPORT_USB &&
+           zmk_endpoint_get_selected().transport == ZMK_TRANSPORT_USB;
+}
+#else
+static bool ble_idle_for_usb(void) { return false; }
+#endif
+
 int update_advertising(void) {
     int err = 0;
     bt_addr_le_t *addr;
     struct bt_conn *conn;
     enum advertising_type desired_adv = ZMK_ADV_NONE;
 
-    if (zmk_ble_active_profile_is_open()) {
+    if (ble_idle_for_usb()) {
+        desired_adv = ZMK_ADV_NONE;
+    } else if (zmk_ble_active_profile_is_open()) {
         desired_adv = ZMK_ADV_CONN;
     } else if (!zmk_ble_active_profile_is_connected()) {
-        desired_adv = ZMK_ADV_CONN;
+        desired_adv =
+            IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST) ? ZMK_ADV_CONN_ACCEPT_LIST : ZMK_ADV_CONN;
         // Need to fix directed advertising for privacy centrals. See
         // https://github.com/zephyrproject-rtos/zephyr/pull/14984 char
         // addr_str[BT_ADDR_LE_STR_LEN]; bt_addr_le_to_str(zmk_ble_active_profile_addr(), addr_str,
@@ -197,10 +257,12 @@ int update_advertising(void) {
     switch (desired_adv + CURR_ADV(advertising_status)) {
     case ZMK_ADV_NONE + CURR_ADV(ZMK_ADV_DIR):
     case ZMK_ADV_NONE + CURR_ADV(ZMK_ADV_CONN):
+    case ZMK_ADV_NONE + CURR_ADV(ZMK_ADV_CONN_ACCEPT_LIST):
         CHECKED_ADV_STOP();
         break;
     case ZMK_ADV_DIR + CURR_ADV(ZMK_ADV_DIR):
     case ZMK_ADV_DIR + CURR_ADV(ZMK_ADV_CONN):
+    case ZMK_ADV_DIR + CURR_ADV(ZMK_ADV_CONN_ACCEPT_LIST):
         CHECKED_ADV_STOP();
         CHECKED_DIR_ADV();
         break;
@@ -208,11 +270,22 @@ int update_advertising(void) {
         CHECKED_DIR_ADV();
         break;
     case ZMK_ADV_CONN + CURR_ADV(ZMK_ADV_DIR):
+    case ZMK_ADV_CONN + CURR_ADV(ZMK_ADV_CONN_ACCEPT_LIST):
         CHECKED_ADV_STOP();
         CHECKED_OPEN_ADV();
         break;
     case ZMK_ADV_CONN + CURR_ADV(ZMK_ADV_NONE):
         CHECKED_OPEN_ADV();
+        break;
+    // Always restart, the active profile (and so the accept list) may have changed.
+    case ZMK_ADV_CONN_ACCEPT_LIST + CURR_ADV(ZMK_ADV_DIR):
+    case ZMK_ADV_CONN_ACCEPT_LIST + CURR_ADV(ZMK_ADV_CONN):
+    case ZMK_ADV_CONN_ACCEPT_LIST + CURR_ADV(ZMK_ADV_CONN_ACCEPT_LIST):
+        CHECKED_ADV_STOP();
+        CHECKED_ACCEPT_LIST_ADV();
+        break;
+    case ZMK_ADV_CONN_ACCEPT_LIST + CURR_ADV(ZMK_ADV_NONE):
+        CHECKED_ACCEPT_LIST_ADV();
         break;
     }
 
@@ -284,6 +357,48 @@ static int ble_save_profile(void) {
 #endif
 }
 
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST)
+
+// Whether a host connection should be dropped: every host while BLE is idle for USB, otherwise
+// any host other than the active profile's. While the active profile is open (pairing), other
+// hosts are tolerated: open advertising can't keep them out, so dropping them would only make them
+// reconnect over and over. They are dropped once pairing completes.
+static bool single_host_should_drop(struct bt_conn *conn) {
+    if (ble_idle_for_usb()) {
+        return true;
+    }
+
+    if (zmk_ble_active_profile_is_open()) {
+        return false;
+    }
+
+    return bt_addr_le_cmp(bt_conn_get_dst(conn), zmk_ble_active_profile_addr()) != 0;
+}
+
+static void single_host_drop_cb(struct bt_conn *conn, void *data) {
+    struct bt_conn_info info;
+
+    if (bt_conn_get_info(conn, &info) || info.role != BT_CONN_ROLE_PERIPHERAL ||
+        info.state != BT_CONN_STATE_CONNECTED) {
+        return;
+    }
+
+    if (!single_host_should_drop(conn)) {
+        return;
+    }
+
+    char addr[BT_ADDR_LE_STR_LEN];
+    bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+    int err = bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+    LOG_DBG("Single host: disconnecting %s (err %d)", addr, err);
+}
+
+static void single_host_drop_inactive(void) {
+    bt_conn_foreach(BT_CONN_TYPE_LE, single_host_drop_cb, NULL);
+}
+
+#endif /* IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST) */
+
 int zmk_ble_prof_select(uint8_t index) {
     if (index >= ZMK_BLE_PROFILE_COUNT) {
         return -ERANGE;
@@ -296,6 +411,10 @@ int zmk_ble_prof_select(uint8_t index) {
 
     active_profile = index;
     ble_save_profile();
+
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST)
+    single_host_drop_inactive();
+#endif
 
     update_advertising();
 
@@ -520,6 +639,16 @@ static void connected(struct bt_conn *conn, uint8_t err) {
 
     LOG_DBG("Connected %s", addr);
 
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST)
+    // The accept list normally keeps other hosts out, this catches connections that raced a
+    // profile switch or arrived while BLE is idle for USB.
+    if (single_host_should_drop(conn)) {
+        LOG_DBG("Single host: rejecting %s, not the active profile's host", addr);
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+        return;
+    }
+#endif
+
     update_advertising();
 
     if (is_conn_active_profile(conn)) {
@@ -662,6 +791,9 @@ static void auth_pairing_complete(struct bt_conn *conn, bool bonded) {
     }
 
     set_profile_address(active_profile, dst);
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST)
+    single_host_drop_inactive();
+#endif
     update_advertising();
 };
 
@@ -678,6 +810,27 @@ static struct bt_conn_auth_cb zmk_ble_auth_cb_display = {
 static struct bt_conn_auth_info_cb zmk_ble_auth_info_cb_display = {
     .pairing_complete = auth_pairing_complete,
 };
+
+#if IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST_IDLE_ON_USB)
+
+static void single_host_endpoint_update(struct k_work *work) {
+    single_host_drop_inactive();
+    update_advertising();
+}
+
+K_WORK_DEFINE(single_host_endpoint_work, single_host_endpoint_update);
+
+void zmk_ble_preferred_transport_changed(void) { k_work_submit(&single_host_endpoint_work); }
+
+static int single_host_endpoint_listener(const zmk_event_t *eh) {
+    k_work_submit(&single_host_endpoint_work);
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(zmk_ble_single_host, single_host_endpoint_listener);
+ZMK_SUBSCRIPTION(zmk_ble_single_host, zmk_endpoint_changed);
+
+#endif /* IS_ENABLED(CONFIG_ZMK_BLE_SINGLE_HOST_IDLE_ON_USB) */
 
 static void zmk_ble_ready(int err) {
     LOG_DBG("ready? %d", err);

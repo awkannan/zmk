@@ -23,6 +23,11 @@ keyboard. Note that at present the active bluetooth profile will immediately rec
 even if OUT_USB is selected. To remain disconnected, another bluetooth profile must be first selected using (e.g.)
 `BT_SEL`.
 
+To stay connected only to the host of the active profile, enable
+[`CONFIG_ZMK_BLE_SINGLE_HOST`](../../config/bluetooth.md). Selecting a profile then disconnects the other hosts, and
+only the active profile's host can reconnect. While a profile with no paired host is selected, other hosts may still
+connect; they are disconnected once the new host is paired.
+
 :::
 
 ## Bluetooth Command Defines
